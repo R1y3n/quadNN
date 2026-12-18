@@ -210,7 +210,9 @@ class ArithmeticTransformer(nn.Module):
         pos = torch.arange(t, device=x.device).unsqueeze(0)
         h = self.tok_emb(x) + self.pos_emb(pos)
         h = self.drop(h)
-        h = self.transformer(h, is_causal=True)
+        # Explicit causal mask (works across torch versions with the encoder stack).
+        causal_mask = torch.triu(torch.full((t, t), float("-inf"), device=x.device), diagonal=1)
+        h = self.transformer(h, mask=causal_mask, is_causal=True)
         h = self.norm(h)
         return self.head(h)
 
