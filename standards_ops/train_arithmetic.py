@@ -102,13 +102,36 @@ def human_readable(op: str, a: int, b: int, target_text: str) -> str:
 # ==========================================
 # Dataset generation
 # ==========================================
-def generate_split(rng: random.Random, size: int, lo: int, hi: int, forbidden: set):
+def _magnitude_tiers(lo: int, hi: int):
+    """Digit-length tiers (1, 2, full) used to make easy cases frequent in training."""
+    m = max(abs(lo), abs(hi))
+    if m >= 100:
+        return [9, 99, m], [0.20, 0.20, 0.60]
+    if m >= 10:
+        return [9, m], [0.30, 0.70]
+    return [max(1, m)], [1.0]
+
+
+def sample_operand(rng: random.Random, lo: int, hi: int, tiered: bool) -> int:
+    if not tiered:
+        return rng.randint(lo, hi)
+    caps, probs = _magnitude_tiers(lo, hi)
+    cap = rng.choices(caps, weights=probs, k=1)[0]
+    a, b = max(lo, -cap), min(hi, cap)
+    if a > b:
+        return rng.randint(lo, hi)
+    return rng.randint(a, b)
+
+
+def generate_split(rng: random.Random, size: int, lo: int, hi: int, forbidden: set,
+                   tiered: bool = False, op_weights=None):
     out = []
     seen = set(forbidden)
+    weights = op_weights if op_weights is not None else [1.0] * len(OPS)
     while len(out) < size:
-        op = rng.choice(OPS)
-        a = rng.randint(lo, hi)
-        b = rng.randint(lo, hi)
+        op = rng.choices(OPS, weights=weights, k=1)[0]
+        a = sample_operand(rng, lo, hi, tiered)
+        b = sample_operand(rng, lo, hi, tiered)
         if op == "/" and b == 0:
             continue  # skip division by zero
         key = (op, a, b)
@@ -316,17 +339,22 @@ def parse_args():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--min-value", type=int, default=-999)
     p.add_argument("--max-value", type=int, default=999)
-    p.add_argument("--train-size", type=int, default=40000)
-    p.add_argument("--val-size", type=int, default=2000)
+    p.add_argument("--train-size", type=int, default=120000)
+    p.add_argument("--val-size", type=int, default=4000)
+    # Training-distribution shaping (val stays uniform over the full range)
+    p.add_argument("--tiered-digits", action=argparse.BooleanOptionalAction, default=True,
+                   help="Train on mixed 1/2/3-digit magnitudes so easy cases are frequent")
+    p.add_argument("--mul-weight", type=float, default=2.0,
+                   help="Relative sampling weight of '*' in train split")
     # Model
-    p.add_argument("--d-model", type=int, default=256)
-    p.add_argument("--n-layers", type=int, default=4)
-    p.add_argument("--n-heads", type=int, default=4)
-    p.add_argument("--ffn", type=int, default=1024)
+    p.add_argument("--d-model", type=int, default=384)
+    p.add_argument("--n-layers", type=int, default=6)
+    p.add_argument("--n-heads", type=int, default=6)
+    p.add_argument("--ffn", type=int, default=1536)
     p.add_argument("--dropout", type=float, default=0.1)
     p.add_argument("--max-seq-len", type=int, default=64)
     # Training
-    p.add_argument("--epochs", type=int, default=30)
+    p.add_argument("--epochs", type=int, default=80)
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--eval-batch-size", type=int, default=256)
     p.add_argument("--lr", type=float, default=1e-3)
@@ -362,9 +390,17 @@ def main():
 
     # ---- 1. Generate / save dataset ----
     rng = random.Random(args.seed)
-    train_records = generate_split(rng, args.train_size, args.min_value, args.max_value, set())
+    train_op_weights = [1.0, 1.0, max(1e-6, args.mul_weight), 1.0]
+    train_records = generate_split(
+        rng, args.train_size, args.min_value, args.max_value, set(),
+        tiered=args.tiered_digits, op_weights=train_op_weights,
+    )
     train_keys = {(r["op"], r["a"], r["b"]) for r in train_records}
-    val_records = generate_split(rng, args.val_size, args.min_value, args.max_value, train_keys)
+    # Validation is always uniform over the full range and strictly held out.
+    val_records = generate_split(
+        rng, args.val_size, args.min_value, args.max_value, train_keys,
+        tiered=False, op_weights=None,
+    )
     overlap = train_keys & {(r["op"], r["a"], r["b"]) for r in val_records}
     assert not overlap, f"train/val overlap: {len(overlap)}"
 
@@ -433,6 +469,9 @@ def main():
             "target_digit_order": "reversed (ones place first) with explicit sign",
             "division_target_format": "q=<signed reversed digits> r=<signed reversed digits>",
             "seq_len": seq_len,
+            "train_tiered_digits": args.tiered_digits,
+            "train_op_weights": dict(zip(OPS, train_op_weights)),
+            "val_sampling": "uniform full range, strictly held out",
         },
         "seed": args.seed,
     }
