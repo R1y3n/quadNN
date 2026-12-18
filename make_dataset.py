@@ -145,7 +145,7 @@ def make_example(method):
     return {"instruction": instruction, "output": output}
 
 def main():
-    n = 40000  # 20k per method
+    n = 20000  # 10k per method
     out_path = "quadratic_cot_dataset.jsonl"
     seen = set()
     count = 0
@@ -159,7 +159,7 @@ def main():
             seen.add(key)
             # keep examples that fit comfortably
             text = ex["instruction"] + ex["output"]
-            if len(text) > 480:
+            if len(text) > 420:
                 continue
             f.write(json.dumps(ex) + "\n")
             count += 1

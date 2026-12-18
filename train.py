@@ -3,14 +3,7 @@ import os
 import time
 import torch
 import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader
-
-# Use all 4 threads for CPU; harmless when using GPU
-try:
-    torch.set_num_threads(4)
-    torch.set_num_interop_threads(4)
-except RuntimeError:
-    pass
+from torch.utils.data import Dataset, DataLoader, TensorDataset
 
 # ==========================================
 # 1. CHARACTER TOKENIZER & VOCABULARY
@@ -37,60 +30,82 @@ def decode(tokens):
 
 
 # ==========================================
-# 2. DATASET & DATALOADER (pre-tokenized)
+# 2. PRETOKENIZE / PAD ONCE
 # ==========================================
-class QuadraticDataset(Dataset):
-    def __init__(self, jsonl_file, max_len=256):
-        self.samples = []
-        self.max_len = max_len
-        dropped = 0
-        max_seen = 0
+def build_pretokenized(jsonl_file, cap=None, cache_path="pretokenized.pt"):
+    samples = []
+    lengths = []
+    dropped = 0
+    with open(jsonl_file, "r") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            data = json.loads(line)
+            tokens = encode(data["instruction"]) + [SEP_IDX] + encode(data["output"]) + [EOS_IDX]
+            samples.append(tokens)
+            lengths.append(len(tokens))
 
-        with open(jsonl_file, "r") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                data = json.loads(line)
-                tokens = encode(data["instruction"]) + [SEP_IDX] + encode(data["output"]) + [EOS_IDX]
-                max_seen = max(max_seen, len(tokens))
-                if len(tokens) <= max_len:
-                    # pre-pack as tensors (unpadded) to save CPU work later
-                    self.samples.append(torch.tensor(tokens, dtype=torch.long))
-                else:
-                    dropped += 1
+    if not lengths:
+        raise RuntimeError(f"No samples found in {jsonl_file}")
 
-        print(f"Loaded {len(self.samples)} samples (dropped {dropped} > {max_len} tokens, max_seen={max_seen})")
+    lengths_t = torch.tensor(lengths)
+    # 99th percentile length cap
+    p99 = int(torch.quantile(lengths_t.float(), 0.99).item())
+    max_seen = int(lengths_t.max().item())
+    if cap is None:
+        cap = min(512, max(64, p99))
+    # make cap at least p99 but not above 512; also ensure it fits actual max if smaller
+    print(f"Token lengths: min={int(lengths_t.min())}, p50={int(torch.quantile(lengths_t.float(),0.5).item())}, p99={p99}, max={max_seen}")
+    print(f"Using max_len cap={cap}")
 
-    def __len__(self):
-        return len(self.samples)
+    kept = []
+    for tokens in samples:
+        if len(tokens) <= cap:
+            kept.append(tokens)
+        else:
+            dropped += 1
 
-    def __getitem__(self, idx):
-        return self.samples[idx]
+    n = len(kept)
+    seq_len = cap - 1  # input/target length after shift
+    inputs = torch.full((n, seq_len), PAD_IDX, dtype=torch.long)
+    targets = torch.full((n, seq_len), PAD_IDX, dtype=torch.long)
+    masks = torch.zeros((n, seq_len), dtype=torch.float32)
 
-
-def pad_collate(batch):
-    # batch is list of 1D long tensors
-    max_len = max(int(s.numel()) for s in batch)
-    bsz = len(batch)
-    padded_input = torch.full((bsz, max_len - 1), PAD_IDX, dtype=torch.long)
-    padded_target = torch.full((bsz, max_len - 1), PAD_IDX, dtype=torch.long)
-    loss_masks = torch.zeros((bsz, max_len - 1), dtype=torch.float32)
-
-    for i, seq_t in enumerate(batch):
-        seq = seq_t.tolist()
-        n = len(seq) - 1
+    for i, seq in enumerate(kept):
         inp = seq[:-1]
         tgt = seq[1:]
-        padded_input[i, :n] = torch.tensor(inp, dtype=torch.long)
-        padded_target[i, :n] = torch.tensor(tgt, dtype=torch.long)
-        if SEP_IDX in seq:
-            sep_pos = seq.index(SEP_IDX)
-            # predict tokens after SEP (targets positions from sep_pos onward)
-            for j in range(sep_pos, len(seq) - 1):
-                loss_masks[i, j] = 1.0
+        L = len(inp)
+        inputs[i, :L] = torch.tensor(inp, dtype=torch.long)
+        targets[i, :L] = torch.tensor(tgt, dtype=torch.long)
+        sep_pos = seq.index(SEP_IDX)  # SEP is in input positions
+        # mask targets from sep_pos onward (predict output tokens)
+        end = min(len(seq) - 1, seq_len)
+        if sep_pos < end:
+            masks[i, sep_pos:end] = 1.0
 
-    return padded_input, padded_target, loss_masks
+    payload = {
+        "inputs": inputs,
+        "targets": targets,
+        "masks": masks,
+        "cap": cap,
+        "max_seen": max_seen,
+        "p99": p99,
+        "kept": n,
+        "dropped": dropped,
+    }
+    torch.save(payload, cache_path)
+    print(f"Pre-tokenized: kept={n}, dropped={dropped}, cap={cap} -> saved {cache_path}")
+    return payload
+
+
+def load_pretokenized(jsonl_file, cache_path="pretokenized.pt", force_rebuild=False):
+    if (not force_rebuild) and os.path.exists(cache_path):
+        payload = torch.load(cache_path, map_location="cpu")
+        # basic sanity: check size matches expectation? just load
+        print(f"Loaded pretokenized cache: {cache_path} (kept={payload['kept']}, cap={payload['cap']})")
+        return payload
+    return build_pretokenized(jsonl_file, cap=None, cache_path=cache_path)
 
 
 # ==========================================
@@ -133,7 +148,7 @@ def quick_accuracy(model, dataloader, device, max_batches=10, use_amp=False):
         inputs = inputs.to(device, non_blocking=True)
         targets = targets.to(device, non_blocking=True)
         loss_masks = loss_masks.to(device, non_blocking=True)
-        with torch.cuda.amp.autocast(enabled=use_amp):
+        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
             logits = model(inputs)
         preds = logits.argmax(dim=-1)
         mask = loss_masks > 0.5
@@ -146,36 +161,40 @@ def quick_accuracy(model, dataloader, device, max_batches=10, use_amp=False):
 def train():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
-    if device.type == "cpu":
-        print(f"Torch threads: intra={torch.get_num_threads()}, inter={torch.get_num_interop_threads()}")
-    else:
+    if device.type == "cuda":
         print(f"GPU: {torch.cuda.get_device_name(0)}")
 
     data_path = "quadratic_cot_dataset.jsonl"
-    try:
-        dataset = QuadraticDataset(data_path, max_len=512)
-    except FileNotFoundError:
+    if not os.path.exists(data_path):
         data_path = "100_minor_quadratic_cot_dataset.jsonl"
-        dataset = QuadraticDataset(data_path, max_len=512)
-    print(f"Dataset: {data_path} ({len(dataset)} samples)")
+    print(f"Dataset: {data_path}")
 
-    # Determine actual max len in dataset for info
-    actual_max = max(int(s.numel()) for s in dataset.samples) if len(dataset) > 0 else 0
-    print(f"Actual max token length in kept samples: {actual_max}")
+    # Pretokenize/pad once into a saved tensor file before the epoch loop
+    cache_path = "pretokenized.pt"
+    payload = build_pretokenized(data_path, cap=None, cache_path=cache_path)
+
+    inputs = payload["inputs"]
+    targets = payload["targets"]
+    masks = payload["masks"]
+    cap = int(payload["cap"])
+    n = int(payload["kept"])
+    print(f"Tensor shapes: inputs={tuple(inputs.shape)}, targets={tuple(targets.shape)}, masks={tuple(masks.shape)}")
+
+    ds = TensorDataset(inputs, targets, masks)
 
     use_amp = device.type == "cuda"  # FP16 on CUDA (T4 tensor cores)
     batch_size = 256 if device.type == "cuda" else 8
-    num_workers = 4 if device.type == "cuda" else 0
+    num_workers = 2 if device.type == "cuda" else 0
     pin_memory = device.type == "cuda"
+    persistent_workers = num_workers > 0
 
     dataloader = DataLoader(
-        dataset,
+        ds,
         batch_size=batch_size,
         shuffle=True,
-        collate_fn=pad_collate,
         num_workers=num_workers,
         pin_memory=pin_memory,
-        persistent_workers=(num_workers > 0),
+        persistent_workers=persistent_workers,
     )
 
     model = MathTransformer(
@@ -186,15 +205,15 @@ def train():
         max_seq_len=512,
     ).to(device)
 
-    epochs = 60
-    # Slightly higher LR for larger batch; AdamW handles it well.
+    epochs = 20
     lr = 3e-3 if batch_size >= 128 else 2e-3
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
     criterion = nn.CrossEntropyLoss(reduction="none", ignore_index=PAD_IDX)
-    scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
-    print(f"Config: epochs={epochs}, batch_size={batch_size}, lr={lr}, amp={use_amp}, num_workers={num_workers}, pin_memory={pin_memory}")
+    print(f"Config: epochs={epochs}, batch_size={batch_size}, lr={lr}, amp={use_amp}, "
+          f"num_workers={num_workers}, pin_memory={pin_memory}, persistent_workers={persistent_workers}, cap={cap}")
 
     model.train()
 
@@ -206,16 +225,16 @@ def train():
         epoch_start = time.time()
         total_loss = 0.0
         n_batches = 0
-        for inputs, targets, loss_masks in dataloader:
-            inputs = inputs.to(device, non_blocking=True)
-            targets = targets.to(device, non_blocking=True)
-            loss_masks = loss_masks.to(device, non_blocking=True)
+        for inputs_b, targets_b, masks_b in dataloader:
+            inputs_b = inputs_b.to(device, non_blocking=True)
+            targets_b = targets_b.to(device, non_blocking=True)
+            masks_b = masks_b.to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
-            with torch.cuda.amp.autocast(enabled=use_amp):
-                logits = model(inputs)
-                loss = criterion(logits.view(-1, VOCAB_SIZE), targets.view(-1))
-                loss = (loss * loss_masks.view(-1)).sum() / (loss_masks.sum() + 1e-8)
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                logits = model(inputs_b)
+                loss = criterion(logits.view(-1, VOCAB_SIZE), targets_b.view(-1))
+                loss = (loss * masks_b.view(-1)).sum() / (masks_b.sum() + 1e-8)
 
             scaler.scale(loss).backward()
             scaler.step(optimizer)
@@ -235,13 +254,13 @@ def train():
         elapsed_str = time.strftime("%H:%M:%S", time.gmtime(time.time() - start_all))
         avg_loss = total_loss / max(1, n_batches)
 
-        # quick accuracy check on a few batches (epochs 10-60) to decide early stop
+        # quick accuracy check
         acc_str = ""
-        do_acc = (epoch + 1) in (10, 15, 20, 25, 30, 40, 50, 60) or (epoch + 1) % 10 == 0
+        do_acc = (epoch + 1) in (5, 10, 15, 20) or (epoch + 1) >= 15
+        acc = None
         if do_acc:
-            acc = quick_accuracy(model, dataloader, device, max_batches=20, use_amp=use_amp)
+            acc = quick_accuracy(model, dataloader, device, max_batches=30, use_amp=use_amp)
             acc_str = f" | acc~{acc*100:.2f}%"
-            # save checkpoint
             ckpt = f"math_transformer_ckpt_e{epoch+1}.pt"
             torch.save(model.state_dict(), ckpt)
             if acc > best_acc:
@@ -253,8 +272,8 @@ def train():
             print(f"Epoch {epoch+1:3d}/{epochs} | Loss: {avg_loss:.4f}{acc_str} | "
                   f"Epoch: {epoch_time:.2f}s | Elapsed: {elapsed_str} | ETA: {eta_str}")
 
-        # Early stop if very good
-        if best_acc >= 0.995 and (epoch + 1) >= 20:
+        # Early stop if very good after epoch 15
+        if best_acc >= 0.995 and (epoch + 1) >= 15:
             print(f"Early stopping at epoch {epoch+1} (best acc {best_acc*100:.2f}%)")
             break
 
