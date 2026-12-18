@@ -10,11 +10,12 @@ def fmt_num(x):
     """Format number cleanly: int if whole, else trim trailing zeros."""
     if isinstance(x, int):
         return str(x)
-    if abs(x - round(x)) < 1e-9:
-        return str(int(round(x)))
-    # round to 6 decimals max, strip trailing zeros
-    s = f"{x:.6f}".rstrip('0').rstrip('.')
-    return s if s else "0"
+    if isinstance(x, float):
+        if abs(x - round(x)) < 1e-9:
+            return str(int(round(x)))
+        s = f"{x:.4f}".rstrip('0').rstrip('.')
+        return s if s else "0"
+    return str(x)
 
 def fmt_num_signed(x):
     """Format with explicit sign for middle terms."""
@@ -118,14 +119,18 @@ def solve_completing_square(a, b, c):
     return "\n".join(lines)
 
 def gen_coeffs():
-    # Mix of integer and decimal coefficients, avoid a=0
+    # Mostly integers for cleaner/shorter training examples; some decimals.
     while True:
-        a = random.choice([random.randint(-20, 20), round(random.uniform(-20, 20), 2)])
+        if random.random() < 0.75:
+            a = random.randint(-20, 20)
+            b = random.randint(-50, 50)
+            c = random.randint(-50, 50)
+        else:
+            a = round(random.uniform(-20, 20), 1)
+            b = round(random.uniform(-50, 50), 1)
+            c = round(random.uniform(-50, 50), 1)
         if abs(a) < 0.5:
             continue
-        b = random.choice([random.randint(-50, 50), round(random.uniform(-50, 50), 2)])
-        c = random.choice([random.randint(-50, 50), round(random.uniform(-50, 50), 2)])
-        # avoid extremely huge or degenerate cases
         return a, b, c
 
 def make_example(method):
@@ -140,13 +145,25 @@ def make_example(method):
     return {"instruction": instruction, "output": output}
 
 def main():
-    n = 20000  # 10k per method
+    n = 40000  # 20k per method
     out_path = "quadratic_cot_dataset.jsonl"
+    seen = set()
+    count = 0
     with open(out_path, "w") as f:
-        for i in range(n // 2):
-            f.write(json.dumps(make_example("delta")) + "\n")
-            f.write(json.dumps(make_example("square")) + "\n")
-    print(f"Wrote {n} examples to {out_path}")
+        while count < n:
+            method = "delta" if count % 2 == 0 else "square"
+            ex = make_example(method)
+            key = ex["instruction"]
+            if key in seen:
+                continue
+            seen.add(key)
+            # keep examples that fit comfortably
+            text = ex["instruction"] + ex["output"]
+            if len(text) > 480:
+                continue
+            f.write(json.dumps(ex) + "\n")
+            count += 1
+    print(f"Wrote {count} examples to {out_path}")
 
 if __name__ == "__main__":
     main()
